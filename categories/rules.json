@@ -1,0 +1,65 @@
+{
+  "categories": {
+    "SALES_HOT": {
+      "emoji": "🔥",
+      "description": "New lead, inquiry, meeting request, demo request",
+      "action": "slack_priority",
+      "keywords": ["interested", "demo", "meeting", "pricing", "quote", "proposal", "intresserad", "offert", "boka", "möte"],
+      "examples": [
+        "Hi, I saw your website and I'm interested in learning more about your AI solutions",
+        "Can we schedule a demo next week?",
+        "What are your pricing options?"
+      ]
+    },
+    "SALES_REPLY": {
+      "emoji": "💬",
+      "description": "Response from prospect or lead in sales pipeline",
+      "action": "slack",
+      "keywords": ["re:", "sv:", "thanks for reaching out", "tack för"],
+      "signals": ["reply_to_outreach", "in_crm"]
+    },
+    "CUSTOMER": {
+      "emoji": "👤",
+      "description": "Existing customer communication",
+      "action": "slack_optional",
+      "detect_by": ["known_customer_domain", "existing_thread"]
+    },
+    "INTERNAL": {
+      "emoji": "📋",
+      "description": "Internal team communication",
+      "action": "log_only",
+      "domains": ["aifysweden.com"]
+    },
+    "NOTIFICATION": {
+      "emoji": "🔔",
+      "description": "Automated notifications, newsletters, marketing",
+      "action": "ignore",
+      "patterns": [
+        "noreply@",
+        "no-reply@",
+        "notifications@",
+        "newsletter@",
+        "marketing@",
+        "unsubscribe"
+      ]
+    },
+    "OTHER": {
+      "emoji": "❓",
+      "description": "Uncategorized emails",
+      "action": "log_only"
+    }
+  },
+  "slack_format": {
+    "sales_hot": {
+      "color": "#ff6b6b",
+      "template": "🔥 *New Sales Lead!*\n\n*From:* {{from}}\n*Subject:* {{subject}}\n\n📝 *Summary:*\n{{summary}}\n\n💡 *Suggested action:* {{suggested_action}}"
+    },
+    "sales_reply": {
+      "color": "#4ecdc4",
+      "template": "💬 *Sales Reply*\n\n*From:* {{from}}\n*Subject:* {{subject}}\n\n📝 *Summary:*\n{{summary}}"
+    }
+  },
+  "ai_prompt": {
+    "categorize": "Analyze this email and categorize it. Return JSON with: category (SALES_HOT|SALES_REPLY|CUSTOMER|INTERNAL|NOTIFICATION|OTHER), confidence (0-1), summary (2-3 sentences in Swedish), suggested_action (if sales-related).\n\nEmail:\nFrom: {{from}}\nSubject: {{subject}}\nBody: {{body}}"
+  }
+}
