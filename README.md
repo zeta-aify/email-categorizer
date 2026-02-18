@@ -2,6 +2,9 @@
 
 AI-powered email categorization and Slack notifications for sales automation.
 
+> **Based on Nova** - Andreas's n8n workflow for email automation.  
+> Original workflow: `workflows/nova-original.json`
+
 ## Overview
 
 This system monitors Gmail inboxes and automatically:

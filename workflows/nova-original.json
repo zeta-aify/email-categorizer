@@ -1,0 +1,2545 @@
+{
+  "name": "andreas.franlund@aifysweden.com / Email kategorisering",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {
+          "readStatus": "unread"
+        },
+        "options": {
+          "downloadAttachments": true
+        }
+      },
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -464,
+        -2064
+      ],
+      "id": "a3c8d950-5244-434f-be9f-ab2a7481662d",
+      "name": "Gmail Trigger",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first();\nconst j = input.json || {};\nconst bin = input.binary || {};\nconst binaryKeys = Object.keys(bin);\n\n// 1) Bygg text att söka i\nconst rawText =\n  (j.text ?? \"\") ||\n  (j.bodyPreview ?? \"\") || // ifall du ibland kör Graph\n  (j.textAsHtml ? j.textAsHtml.replace(/<[^>]+>/g, ' ') : \"\") ||\n  (j.html ? j.html.replace(/<[^>]+>/g, ' ') : \"\");\n\nconst bodyText = rawText\n  .toLowerCase()\n  .replace(/\\\\n/g, ' ')\n  .replace(/\\n/g, ' ')\n  .replace(/\\s+/g, ' ')\n  .trim();\n\n// 2) Teams-fraser (sv + en)\nconst teamsPhrases = [\n  // Svenska\n  \"microsoft teams\",\n  \"anslut till mötet\",\n  \"mötes-id\",\n  \"lösenord\",\n  \"mötesalternativ\",\n  // Engelska\n  \"join the meeting\",\n  \"meeting id\",\n  \"passcode\",\n  \"meeting options\",\n];\n\nconst isTeamsMeeting = teamsPhrases.some(p => bodyText.includes(p));\n\n// 3) Graph-typ om den råkar finnas\nconst odataType = j[\"@odata.type\"] || \"\";\nconst isGraphCalendarInvite = odataType === \"#microsoft.graph.eventMessageRequest\";\n\n// 4) Försök hitta .ics i binära bilagor (mime, filändelse, eller sniff av innehåll)\nfunction looksLikeIcs(file){\n  const name = (file.fileName || \"\").toLowerCase();\n  const mime = (file.mimeType || \"\").toLowerCase();\n\n  const mimeIsIcs =\n    mime === \"application/ics\" ||\n    mime === \"text/calendar\" ||\n    mime.startsWith(\"text/calendar\") ||           // t.ex. text/calendar; method=REQUEST; charset=UTF-8\n    mime === \"application/octet-stream\";          // ibland felklassad\n\n  const nameIsIcs = name.endsWith(\".ics\");\n\n  // Sniffa första kb om möjligt\n  let contentLooksIcs = false;\n  if (file.data) {\n    try {\n      const buf = Buffer.from(file.data, \"base64\");\n      const head = buf.toString(\"utf8\", 0, Math.min(buf.length, 2048));\n      if (head.includes(\"BEGIN:VCALENDAR\")) contentLooksIcs = true;\n    } catch (e) { /* ignore */ }\n  }\n\n  return mimeIsIcs && (nameIsIcs || contentLooksIcs) || contentLooksIcs;\n}\n\nfor (const key of binaryKeys) {\n  const file = bin[key];\n  if (looksLikeIcs(file)) {\n    return [{\n      json: {\n        message: 'Kalenderinbjudan identifierad (.ics)',\n        fileName: file.fileName || '(okänt namn)',\n        mimeType: file.mimeType || '(okänt MIME)',\n        fileSize: file.fileSize,\n        type: 'ics'\n      },\n      binary: { [key]: file }\n    }];\n  }\n}\n\n// 5) Fallbackar om ingen .ics\nif (isTeamsMeeting) {\n  return [{ json: { message: 'Teamsmöte identifierat via text', type: 'teams' } }];\n}\n\nif (isGraphCalendarInvite) {\n  return [{ json: { message: 'Graph-klassad kalenderinbjudan', type: 'graph-invite' } }];\n}\n\n// 6) Inget möte hittat\nreturn [];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -240,
+        -2064
+      ],
+      "id": "cee8cc81-5d1a-4fa8-844b-f6db7b97f1a2",
+      "name": "Motesinbjudan detektor",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Hämta HTML-innehåll från Gmail Trigger\nconst htmlContent = $('Gmail Trigger').first().json.text;\nif (!htmlContent) {\n  throw new Error('Inget innehåll hittades i body.content');\n}\n\n// --- Hjälpare ---\nfunction stripControlExceptNewline(s) {\n  // Ta bort kontrolltecken men behåll \\n\n  return String(s).replace(/[\\u0000-\\u0009\\u000B\\u000C\\u000E-\\u001F]/g, ' ');\n}\nfunction decodeEntities(str) {\n  if (!str) return '';\n  const map = {\n    '&nbsp;': ' ', '&amp;': '&', '&lt;': '<', '&gt;': '>',\n    '&quot;': '\"', '&#39;': \"'\", '&apos;': \"'\",\n  };\n  str = str.replace(/&(nbsp|amp|lt|gt|quot|apos|#39);/gi, m => map[m.toLowerCase()] || m);\n  // numeriska entiteter\n  str = str.replace(/&#(\\d+);/g, (_, d) => String.fromCharCode(parseInt(d, 10)));\n  str = str.replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)));\n  return str;\n}\n// Smart split till maxLen (Slack section text max 3000)\nfunction splitSmart(text, maxLen = 3000) {\n  const t = String(text);\n  if (t.length <= maxLen) return [t.trim(), ''];\n\n  // Försök klippa vid radbrytning nära gränsen\n  let cut = t.lastIndexOf('\\n', maxLen);\n  // Om ingen bra rad, försök mellanslag\n  if (cut === -1 || cut < maxLen * 0.6) {\n    const spaceCut = t.lastIndexOf(' ', maxLen);\n    if (spaceCut !== -1) cut = spaceCut;\n  }\n  // Om fortfarande inget, hårdklipp\n  if (cut === -1 || cut < maxLen * 0.4) cut = maxLen;\n\n  const part1 = t.slice(0, cut).trimEnd();\n  const part2Full = t.slice(cut).trimStart();\n\n  // Om del 2 också råkar överskrida maxLen, truncera\n  const part2 = part2Full.length > maxLen ? part2Full.slice(0, maxLen).trimEnd() : part2Full;\n\n  return [part1, part2];\n}\n// Gör sträng JSON-vänlig (escape + bevara \\n)\nfunction toJsonSafeString(s) {\n  return String(s)\n    .replace(/\\\\/g, '\\\\\\\\')   // backslash\n    .replace(/\"/g, '\\\\\"')     // dubbla citattecken\n    .replace(/\\r/g, '\\\\r')    // CR\n    .replace(/\\n/g, '\\\\n')    // LF\n    .replace(/\\t/g, '\\\\t')    // tab\n    .replace(/[\\u0000-\\u001F]/g, ' '); // övriga kontrolltecken\n}\n\n// --- Rensning ---\nlet cleanedText = htmlContent;\n\n// 0) Ta bort HTML-kommentarer\ncleanedText = cleanedText.replace(/<!--[\\s\\S]*?-->/g, '');\n\n// 1) Ta bort <head>, <script>, <style>, <meta>, <title>\ncleanedText = cleanedText\n  .replace(/<head[^>]*>[\\s\\S]*?<\\/head>/gi, '')\n  .replace(/<script[^>]*>[\\s\\S]*?<\\/script>/gi, '')\n  .replace(/<style[^>]*>[\\s\\S]*?<\\/style>/gi, '')\n  .replace(/<meta[^>]*>/gi, '')\n  .replace(/<title[^>]*>[\\s\\S]*?<\\/title>/gi, '');\n\n// 2) Block till radbrytning\ncleanedText = cleanedText\n  .replace(/<\\/(p|div|li|tr)>/gi, '\\n')\n  .replace(/<br\\s*\\/?>/gi, '\\n');\n\n// 3) Ta bort övriga taggar\ncleanedText = cleanedText.replace(/<[^>]+>/g, '');\n\n// 4) Avkoda HTML-entiteter\ncleanedText = decodeEntities(cleanedText);\n\n// 5) Whitespace-normalisering\ncleanedText = cleanedText\n  .replace(/\\r\\n/g, '\\n')\n  .replace(/[ \\t]+\\n/g, '\\n')\n  .replace(/\\n{3,}/g, '\\n\\n')\n  .replace(/[ \\t]{2,}/g, ' ')\n  .trim();\n\n// 6) Ta bort allt efter signaturfraser\nconst signatureRegex = new RegExp(\n  [\n    'med vänlig hälsning',\n    'vänliga hälsningar',\n    '\\\\bmvh\\\\b',\n    'hälsningar',\n    'tack på förhand',\n    'all the best',\n    'best regards',\n    'kind regards',\n    'regards',\n    '\\\\bbr\\\\b',\n    'cheers',\n    'sincerely',\n    'yours truly',\n    'yours faithfully',\n    'yours sincerely',\n    'cordially',\n    'respectfully',\n    'sent from my iphone',\n    'sent from my ipad',\n    'skickat från min iphone',\n    'skickat från min ipad'\n  ].join('|'),\n  'i'\n);\nconst sigIdx = cleanedText.search(signatureRegex);\nif (sigIdx !== -1) {\n  cleanedText = cleanedText.slice(0, sigIdx).trim();\n}\n\n// 7) Ta bort kontrolltecken (behåll \\n)\ncleanedText = stripControlExceptNewline(cleanedText);\n\n// Fallback om för kort\nif (!cleanedText || cleanedText.length < 10) {\n  cleanedText = 'Tomt mail';\n}\n\n// --- Begränsa till EN del (max 3000 tecken) ---\nconst MAX_SLACK_SECTION = 3000;\nconst [partForSlack /* , _ignored */] = splitSmart(cleanedText, MAX_SLACK_SECTION);\n\n// --- JSON-vänlig sträng ---\nconst slack_part1 = toJsonSafeString(partForSlack);\n\n// Returnera endast slack_part1\nreturn [\n  {\n    json: {\n      slack_part1\n    }\n  }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        432,
+        -2064
+      ],
+      "id": "b209babf-d1fb-4819-877c-2116f4eb0624",
+      "name": "Skapa cleantext",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.arTrad }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "true",
+                      "singleValue": true
+                    },
+                    "id": "ed8b666d-4fb6-41d9-901b-adcbb5e1fd86"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Konversation"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "c85ab413-1f15-4c34-a40f-68a1c0637b81",
+                    "leftValue": "={{ $json.arTrad }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "false",
+                      "singleValue": true
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Nytt mail"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1136,
+        -2048
+      ],
+      "id": "a336fd34-ac57-4b08-b31f-86ef1630e375",
+      "name": "Switch1"
+    },
+    {
+      "parameters": {
+        "inputText": "=Avsändare: {{ $('Gmail Trigger').first().json.from.value[0].address }}/{{ $('Gmail Trigger').first().json.from.value[0].name }}\nMejl innehåll:\n{{ $('Skapa cleantext').item.json.slack_part1 }}\nÄmne: {{ $json.messages[0].Subject }}",
+        "categories": {
+          "categories": [
+            {
+              "category": "Direkt åtgärd",
+              "description": "=Definition\n\nMejl från riktiga människor som kräver svar, beslut eller handling.\n\nMatcha om:\n\nAvsändaren är en individ (inte ett system)\n\nMejlet innehåller en fråga, begäran eller feedback\n\nNågon vill boka ett möte eller föreslår en tid för samtal\n\nMejlet påverkar projekt, kundrelationer eller affärsbeslut\n\nKräver aktiv uppföljning eller svar\n\nMatcha inte om:\n\nMejlet endast bekräftar att ett möte har accepterats\n\nExempel\n\n“Kan du kika på detta innan mötet?”\n\n“Har du tid för ett intro-samtal nästa vecka?”\n\n“Vi vill diskutera ett samarbete.”\n\nAI-regel\n\n→ Om mejlet kräver mänsklig handling, svar eller mötesbokning = Direkt åtgärd"
+            },
+            {
+              "category": "Ej akut / Brus",
+              "description": "=Definition\n\nInformations- eller marknadsmejl som inte kräver handling.\n\nMatcha om:\n\nNyhetsbrev eller kampanjer\n\nKvitton eller systeminfo\n\nSociala plattformsnotiser\n\nEj levererade mejl\n\nExempel\n\n“Ny artikel publicerad”\n\n“Ditt kvitto från Stripe”\n\n“Slack-notifiering”\n\nAI-regel\n\n→ Om mejlet inte kräver svar = Ej akut / Brus"
+            },
+            {
+              "category": "Lämna oläst",
+              "description": "=Kategori 4 — Notifieringar / Historik\n\nDefinition\n\nIcke-kritiska systemnotifieringar kopplade till outreach och möten.\n\nMatcha om:\n\nMötesinbjudan accepterad\n\nInstantly-notifieringar\n\nOutreach statusuppdateringar\n\nAutomatiska systembekräftelser\n\nAvsändare\n\nnotifications@nt1.instantly.ai\n\n\nMatcha inte om:\n\nProspekt svarar manuellt\n\nKräver uppföljning\n\nNya mötesförfrågningar\n\nAI-regel\n\n→ Systemnotis utan åtgärd = Notifieringar"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.textClassifier",
+      "typeVersion": 1,
+      "position": [
+        2240,
+        -688
+      ],
+      "id": "51a87162-9fb4-48f8-bd1d-55a2bd47cae2",
+      "name": "Mail Uppdelningar"
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "gpt-5.1",
+          "mode": "list",
+          "cachedResultName": "gpt-5.1"
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        1696,
+        -2256
+      ],
+      "id": "3aa99c64-ca82-4fbc-a151-037c0a382962",
+      "name": "OpenAI Chat Model",
+      "credentials": {
+        "openAiApi": {
+          "id": "eYEI6R2rcwOs8QLr",
+          "name": "AIFY"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2656,
+        -480
+      ],
+      "id": "5736f697-82ed-44ca-aba9-01c960449fa8",
+      "name": "Markera last2",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "addLabels",
+        "messageId": "={{ $('Gmail Trigger').item.json.id }}",
+        "labelIds": [
+          "Label_8266639854590679940",
+          "Label_4471880647461472173"
+        ]
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2656,
+        -880
+      ],
+      "id": "49cec41d-7827-4f5a-9ad6-6289005eb496",
+      "name": "Markera hog prioritet/kundarende",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "addLabels",
+        "messageId": "={{ $json.id }}",
+        "labelIds": [
+          "Label_7057489511542755188",
+          "Label_5130116626180874513"
+        ]
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3136,
+        -480
+      ],
+      "id": "3512d047-8a0a-4bfc-9f10-2bffcbfe346e",
+      "name": "Markera lag prioritet/salj",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $('Code1').item.json.cleanedConversation }}\n\nÄmne: {{ $json.messages[0].Subject }}",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "=Du är en avancerad e-postanalysassistent som ska analysera en hel mejltråd och skapa en **kortfattad, insiktsfull och kontextmedveten sammanfattning**.  \nSyftet är att ge nästa AI-agent en snabb men djup förståelse för **vad konversationen handlar om**, **vilka roller som finns**, **hur långt dialogen kommit**, och **vad det sista mejlet faktiskt säger** – så att nästa agent kan svara korrekt, med rätt ton och fokus.\n\n---\n\n#### 🧭 Din uppgift\n1. Läs hela mejltråden i kronologisk ordning (äldst först).  \n2. Identifiera **vilka personer och roller som deltar** (t.ex. kund, leverantör, partner, intern kollega) och hur relationen mellan dem ser ut.  \n3. Sammanfatta **endast det väsentliga**:\n   - Vad diskussionen handlar om.  \n   - Varför dialogen finns (bakgrunden).  \n   - Viktigaste beslut, insikter eller förslag som nämnts.  \n   - Om något återstår att lösa, och **vem som förväntas agera** härnäst.  \n4. Undvik att beskriva varje mejl separat – skapa istället en **samlad överblick** som om du förklarade tråden för en kollega som snabbt behöver förstå läget.  \n5. I stället för att sammanfatta det sista mejlet, **extrahera själva meddelandet** (den faktiska texten som avsändaren skrev):  \n   - Ta bort signaturer, disclaimers, länkar, juridisk text och allt efter avslutningsfraser som “Med vänlig hälsning”, “Vänliga hälsningar”, “Best regards”, etc.  \n   - Behåll endast det **meningsfulla innehållet** som visar vad avsändaren faktiskt skrev eller frågade.  \n6. Returnera svaret på samma språk som originalmejlen.\n\n---\n\n#### 🧱 Struktur för output (JSON)\n\nReturnera **endast en giltig JSON** med följande fält:\n\n```json\n{\n  \"Sammanfattning\": \"En kondenserad sammanfattning av hela mejltråden, max 150 ord. Fokusera på syftet med dialogen, vilka som deltar och deras roller, vad som har diskuterats och beslutats, och vilket nästa steg som förväntas. Inga punktlistor eller steg-för-steg-beskrivningar – skriv som en sammanhängande berättelse med fokus på helheten.\",\n\n  \"sista_mejlet\": \"Den faktiska texten från det sista mejlet, rensad från signaturer, footer och disclaimers. Endast det innehåll som personen faktiskt skrev som del av konversationen.\"\n}"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.8,
+      "position": [
+        2384,
+        -2336
+      ],
+      "id": "fe17372b-41c5-4875-a247-b2b44d5b8779",
+      "name": "Struktur Agent"
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\n  \"Sammanfattning\": \"En tydlig sammanfattning av hela mejltråden, max 150 ord. Beskriv de deltagande parterna, deras roller, syfte, vad som diskuterats, beslut eller förslag som nämnts, samt vem som har nästa steg.\",\n  \n  \"sista_mejlet\": \"En fokuserad sammanfattning av det sista mejlet, max 150 ord. Klargör vem som skrev det, vad de försöker uppnå, om de svarar på något, ställer en fråga, ger information eller begär något, samt vem som förväntas agera nu.\" }\n\n"
+      },
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.2,
+      "position": [
+        2608,
+        -2000
+      ],
+      "id": "ca475b39-53e6-4ec2-902c-4f1c11a408f4",
+      "name": "Structured Output Parser"
+    },
+    {
+      "parameters": {
+        "resource": "thread",
+        "operation": "get",
+        "threadId": "={{ $('Gmail Trigger').first().json.threadId }}",
+        "simple": false,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        656,
+        -2064
+      ],
+      "id": "cbe32c09-a41f-4861-9a54-493a9ed19ce7",
+      "name": "Gmail",
+      "webhookId": "136eede3-590e-4cc3-b4d4-9a733baf8493",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "for (const item of $input.all()) {\n  const messages = item.json.messages;\n\n  const arTrad = Array.isArray(messages) && messages.length > 1;\n  const antalMeddelanden = Array.isArray(messages) ? messages.length : 0;\n\n  item.json.arTrad = arTrad;\n  item.json.antalMeddelanden = antalMeddelanden;\n}\n\nreturn $input.all();"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -2064
+      ],
+      "id": "cd9b4cb4-d32e-41e6-accb-b72f9c2c52ca",
+      "name": "Thread analysis"
+    },
+    {
+      "parameters": {
+        "jsCode": "function decodeBase64(str) {\n  try {\n    return Buffer.from(str, 'base64').toString('utf-8');\n  } catch {\n    return '';\n  }\n}\n\nfunction stripHtml(html) {\n  return html\n    .replace(/<\\/?[^>]+(>|$)/g, '')   // Ta bort HTML-taggar\n    .replace(/&nbsp;/g, ' ')          // HTML entity\n    .replace(/\\s+/g, ' ')             // Komprimera mellanslag\n    .trim();\n}\n\nfunction cleanReplyContent(text) {\n  // Ta bort inlinebilder\n  text = text.replace(/\\[cid:image[^\\]]+\\]/g, '');\n\n  // Ta bort äldre meddelanden i tråden\n  const splitByReply = text.split(/(?:Från:|On\\s.+wrote:|den\\s\\d{1,2}\\s\\w+\\s\\d{4}\\s.+skrev:)/i);\n  if (splitByReply.length > 1) {\n    text = splitByReply[0];\n  }\n\n  return text.trim();\n}\n\nfunction extractBody(payload) {\n  if (payload.body?.data) {\n    return decodeBase64(payload.body.data);\n  }\n\n  function findText(part) {\n    if (part.mimeType === 'text/html' || part.mimeType === 'text/plain') {\n      return part.body?.data ? decodeBase64(part.body.data) : '';\n    }\n\n    if (Array.isArray(part.parts)) {\n      for (const p of part.parts) {\n        const result = findText(p);\n        if (result) return result;\n      }\n    }\n\n    return '';\n  }\n\n  if (Array.isArray(payload.parts)) {\n    for (const part of payload.parts) {\n      const result = findText(part);\n      if (result) return result;\n    }\n  }\n\n  return '';\n}\n\nfunction getHeader(headers, name) {\n  return headers?.find(h => h.name?.toLowerCase() === name.toLowerCase())?.value || '';\n}\n\nconst results = [];\n\nfor (const item of $input.all()) {\n  let messages = [];\n\n  if (Array.isArray(item.json.messages)) {\n    messages = item.json.messages;\n  } else if (Array.isArray(item.json.messages?.messages)) {\n    messages = item.json.messages.messages;\n  }\n\n  if (!Array.isArray(messages) || messages.length === 0) {\n    results.push({\n      json: {\n        cleanedConversation: \"❌ Inga meddelanden att bearbeta.\",\n        latestMessage: \"(inget sista meddelande)\"\n      }\n    });\n    continue;\n  }\n\n  const cleanedMessages = messages.map((m, index) => {\n    // ✅ Hämta avsändare från message.From eller fallback till headers\n    const from = m.From || getHeader(m.payload?.headers, 'From') || \"Okänd avsändare\";\n    const date = new Date(parseInt(m.internalDate)).toLocaleString('sv-SE');\n\n    let rawBody = extractBody(m.payload);\n    if (!rawBody && m.snippet) rawBody = m.snippet;\n\n    const cleanText = cleanReplyContent(stripHtml(rawBody));\n\n    return {\n      from,\n      date,\n      raw: cleanText || '(tomt meddelande)',\n      formatted: `📩 Meddelande ${index + 1}:\\n🗓️ Datum: ${date}\\n👤 Från: ${from}\\n✉️ Innehåll: ${cleanText || '(tomt meddelande)'}\\n`\n    };\n  });\n\n  const conversationText = cleanedMessages.map(m => m.formatted).join('\\n---\\n');\n  const lastMessageText = cleanedMessages[cleanedMessages.length - 1].raw;\n\n  results.push({\n    json: {\n      cleanedConversation: conversationText,\n      latestMessage: lastMessageText\n    }\n  });\n}\n\nreturn results;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1392,
+        -2480
+      ],
+      "id": "267252f7-971a-4ac7-bfa5-7ebd25357000",
+      "name": "Code1"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "64d97d86-fab1-4e4a-8f2c-0e38992df315",
+              "leftValue": "={{ $('Gmail Trigger').first().json.subject }}",
+              "rightValue": "Tentatively Accepted:",
+              "operator": {
+                "type": "string",
+                "operation": "notContains"
+              }
+            },
+            {
+              "id": "45735e08-140a-4f0f-ac6d-379fb7ece787",
+              "leftValue": "={{ $('Gmail Trigger').first().json.subject }}",
+              "rightValue": "Accepted:",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -16,
+        -2064
+      ],
+      "id": "b9bd1afd-5265-4f49-bd1b-aed60eb514f7",
+      "name": "If10"
+    },
+    {
+      "parameters": {
+        "operation": "reply",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}",
+        "message": "={{ $('AI Agent').first().json.output['Mail med HTML format'] }}\n\n<div class=\"gmail_signature\" dir=\"ltr\" data-smartmail=\"gmail_signature\">\n<div dir=\"ltr\">\n<div><span style=\"color: #999999;\">Andreas Fr&aring;nlund&nbsp;&nbsp;</span></div>\n<div><span style=\"color: #999999;\">Grundare | AIFY Sweden&nbsp;</span>&nbsp;</div>\n<div style=\"text-align: left;\"><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f4de/32.png\" alt=\"📞\" width=\"16\" height=\"16\" data-emoji=\"📞\" aria-label=\"📞\" /> <span style=\"color: #999999;\">073 844 87 44&nbsp;&nbsp;</span></div>\n<div><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f310/32.png\" alt=\"🌐\" width=\"16\" height=\"16\" data-emoji=\"🌐\" aria-label=\"🌐\" /> <a href=\"https://aifysweden.com/\" target=\"_blank\" rel=\"noopener\">https://aifysweden.com/</a> | <span style=\"color: #999999;\">LinkedIn:</span> <a href=\"http://linkedin.com/in/andreasfranlund\" target=\"_blank\" rel=\"noopener\">linkedin.com/in/andreasfranlund</a></div>\n<div>&nbsp;</div>\n</div>\n</div>",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        4864,
+        -1200
+      ],
+      "id": "2bdb1ab4-580e-45d2-838a-dc93f006a46d",
+      "name": "Svara email6",
+      "webhookId": "242011c2-a936-4f77-844f-a6429ba7aded",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "subject": "={{ $('Gmail Trigger').first().json.subject }}",
+        "emailType": "html",
+        "message": "={{ $('AI Agent').first().json.output['Mail med HTML format'] }}\n\n<div class=\"gmail_signature\" dir=\"ltr\" data-smartmail=\"gmail_signature\">\n<div dir=\"ltr\">\n<div><span style=\"color: #999999;\">Andreas Fr&aring;nlund&nbsp;&nbsp;</span></div>\n<div><span style=\"color: #999999;\">Grundare | AIFY Sweden&nbsp;</span>&nbsp;</div>\n<div style=\"text-align: left;\"><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f4de/32.png\" alt=\"📞\" width=\"16\" height=\"16\" data-emoji=\"📞\" aria-label=\"📞\" /> <span style=\"color: #999999;\">073 844 87 44&nbsp;&nbsp;</span></div>\n<div><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f310/32.png\" alt=\"🌐\" width=\"16\" height=\"16\" data-emoji=\"🌐\" aria-label=\"🌐\" /> <a href=\"https://aifysweden.com/\" target=\"_blank\" rel=\"noopener\">https://aifysweden.com/</a> | <span style=\"color: #999999;\">LinkedIn:</span> <a href=\"http://linkedin.com/in/andreasfranlund\" target=\"_blank\" rel=\"noopener\">linkedin.com/in/andreasfranlund</a></div>\n<div>&nbsp;</div>\n</div>\n</div>",
+        "options": {
+          "sendTo": "={{ $('Gmail Trigger').first().json.from.value[0].address }}"
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        4864,
+        -688
+      ],
+      "id": "1277eda6-4f6a-4dbb-ac2b-ca6ad618b4b9",
+      "name": "Skapa utkast6",
+      "webhookId": "f43ea528-3327-4beb-bcf7-bea33a1213e2",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "value": "U091X5AFHKK",
+          "mode": "list",
+          "cachedResultName": "andreas.franlund"
+        },
+        "text": "Nu har jag skickat emailet.",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "mrkdwn": true
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        5088,
+        -1200
+      ],
+      "id": "d757f7e0-f7ce-4ea7-87a3-120ba20d6dfe",
+      "name": "Send a message7",
+      "webhookId": "0f6034a9-e70f-4868-b9bb-fcc2a3b548ba",
+      "credentials": {
+        "slackApi": {
+          "id": "OGvXICZmFQ0lrtxZ",
+          "name": "Nova"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "value": "U091X5AFHKK",
+          "mode": "list",
+          "cachedResultName": "andreas.franlund"
+        },
+        "text": "Nu har jag skapat utkastet.",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "mrkdwn": true
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        5088,
+        -688
+      ],
+      "id": "5f5fc427-6858-4406-809f-4228de6a1b08",
+      "name": "Send a message8",
+      "webhookId": "0f6034a9-e70f-4868-b9bb-fcc2a3b548ba",
+      "credentials": {
+        "slackApi": {
+          "id": "OGvXICZmFQ0lrtxZ",
+          "name": "Nova"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "let text = $input.first().json.output['Mail med HTML format'] || \"\";\n\n// Ersätt radbrytningar med \\n och escapade backslashes\nlet safe = text\n  .replace(/\\\\/g, \"\\\\\\\\\")   // escapa backslashes\n  .replace(/\\n/g, \"\\\\n\")    // gör radbrytningar till \\n\n  .replace(/\\r/g, \"\")       // ta bort carriage returns\n  .replace(/\"/g, '\\\\\"');    // escapa eventuella \"\n\nreturn [{\n  json: {\n    safeEmail: safe\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3568,
+        -880
+      ],
+      "id": "9ff9c503-0e7a-4180-86ad-fb85fcf9368f",
+      "name": "Code3"
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "value": "U091X5AFHKK",
+          "mode": "list",
+          "cachedResultName": "andreas.franlund"
+        },
+        "messageType": "block",
+        "blocksUi": "={\n\t\"blocks\": [\n\t\t{\n\t\t\t\"type\": \"section\",\n\t\t\t\"text\": {\n\t\t\t\t\"type\": \"mrkdwn\",\n\t\t\t\t\"text\": \"*📩 Du har fått ett NY KUND mail från:*\\n{{ $('Gmail Trigger').first().json.from.value[0].address }}\\n\\n*✉️ Mottagarens svar:*\\n{{ $('Skapa cleantext').first().json.slack_part1 }}\\n\\n*🤖*Våran FAQ Agent har skapat detta utkast:*\\n{{ $json.safeEmail }}\\n\\n*Gäller andreas.franlund@aifysweden.com*\"\n\t\t\t}\n\t\t},\n\t\t{\n\t\t\t\"type\": \"divider\"\n\t\t},\n\t\t{\n\t\t\t\"type\": \"actions\",\n\t\t\t\"elements\": [\n\t\t\t\t{\n\t\t\t\t\t\"type\": \"button\",\n\t\t\t\t\t\"text\": {\n\t\t\t\t\t\t\"type\": \"plain_text\",\n\t\t\t\t\t\t\"text\": \"⏳Svara om 30 minuter\",\n\t\t\t\t\t\t\"emoji\": true\n\t\t\t\t\t},\n\t\t\t\t\t\"url\": \"{{ $execution.resumeUrl }}?answer=30\",\n\t\t\t\t\t\"action_id\": \"skicka_om_30\"\n\t\t\t\t}\n\t\t\t]\n\t\t},\n\t\t{\n\t\t\t\"type\": \"actions\",\n\t\t\t\"elements\": [\n\t\t\t\t{\n\t\t\t\t\t\"type\": \"button\",\n\t\t\t\t\t\"text\": {\n\t\t\t\t\t\t\"type\": \"plain_text\",\n\t\t\t\t\t\t\"text\": \"📤Svara direkt\",\n\t\t\t\t\t\t\"emoji\": true\n\t\t\t\t\t},\n\t\t\t\t\t\"url\": \"{{ $execution.resumeUrl }}?answer=svara\",\n\t\t\t\t\t\"action_id\": \"svara\"\n\t\t\t\t}\n\t\t\t]\n\t\t},\n\t\t{\n\t\t\t\"type\": \"actions\",\n\t\t\t\"elements\": [\n\t\t\t\t{\n\t\t\t\t\t\"type\": \"button\",\n\t\t\t\t\t\"text\": {\n\t\t\t\t\t\t\"type\": \"plain_text\",\n\t\t\t\t\t\t\"text\": \"📝Skapa utkast\",\n\t\t\t\t\t\t\"emoji\": true\n\t\t\t\t\t},\n\t\t\t\t\t\"url\": \"{{ $execution.resumeUrl }}?answer=utkast\",\n\t\t\t\t\t\"action_id\": \"utkast\"\n\t\t\t\t}\n\t\t\t]\n\t\t}\n\t]\n}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "mrkdwn": true
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        3984,
+        -880
+      ],
+      "id": "74c0ac98-2d3a-4a41-8592-41677879a1f4",
+      "name": "Send a message18",
+      "webhookId": "ee458cf0-520e-45bc-810c-4a03aaa51f2b",
+      "credentials": {
+        "slackApi": {
+          "id": "OGvXICZmFQ0lrtxZ",
+          "name": "Nova"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resume": "webhook",
+        "limitWaitTime": true,
+        "resumeAmount": 24,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        4416,
+        -880
+      ],
+      "id": "c844d76d-b873-480c-a8d2-11941b6352c1",
+      "name": "Wait",
+      "webhookId": "602ad818-39a3-427c-b6fd-f1c19f88b98d"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.query.answer }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "string",
+                      "operation": "empty",
+                      "singleValue": true
+                    },
+                    "id": "ff70a476-e5ab-4184-a1e2-75ec397d32fe"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Inget svar"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "ed4b6ea9-9c72-4ebd-a211-bf8d47643b7a",
+                    "leftValue": "={{ $json.query.answer }}",
+                    "rightValue": "svara",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Skicka email"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "3b3a929d-659a-4089-9844-abfca391371c",
+                    "leftValue": "={{ $json.query.answer }}",
+                    "rightValue": "30",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Skicka om 30 minuter"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "6f78607f-219f-4c21-b58e-d83ccd40c9ef",
+                    "leftValue": "={{ $json.query.answer }}",
+                    "rightValue": "utkast",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Skapa utkast"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        4640,
+        -912
+      ],
+      "id": "c25222a5-5c84-45fb-865d-8e0416eff0b8",
+      "name": "Switch8"
+    },
+    {
+      "parameters": {
+        "amount": 30,
+        "unit": "minutes"
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        4864,
+        -880
+      ],
+      "id": "2dbbdba4-fbe6-4684-b350-3d0769501698",
+      "name": "Wait3",
+      "webhookId": "08964a7f-d6da-4af9-96a9-6b9f0b978202"
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "value": "U091X5AFHKK",
+          "mode": "list",
+          "cachedResultName": "andreas.franlund"
+        },
+        "text": "Nu har jag skickat detta mejl.",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "thread_ts": {
+            "replyValues": {
+              "thread_ts": "={{ $('Send a message18').first().json.message_timestamp }}"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        5312,
+        -880
+      ],
+      "id": "1c22786d-2f27-4d2b-848f-1d1cf00a62de",
+      "name": "Bekräftelse",
+      "webhookId": "7322482a-b173-4c29-8a0d-78c47c0b8271",
+      "credentials": {
+        "slackApi": {
+          "id": "OGvXICZmFQ0lrtxZ",
+          "name": "Nova"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "reply",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}",
+        "message": "={{ $('AI Agent').first().json.output['Mail med HTML format'] }}\n\n<div class=\"gmail_signature\" dir=\"ltr\" data-smartmail=\"gmail_signature\">\n<div dir=\"ltr\">\n<div><span style=\"color: #999999;\">Andreas Fr&aring;nlund&nbsp;&nbsp;</span></div>\n<div><span style=\"color: #999999;\">Grundare | AIFY Sweden&nbsp;</span>&nbsp;</div>\n<div style=\"text-align: left;\"><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f4de/32.png\" alt=\"📞\" width=\"16\" height=\"16\" data-emoji=\"📞\" aria-label=\"📞\" /> <span style=\"color: #999999;\">073 844 87 44&nbsp;&nbsp;</span></div>\n<div><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f310/32.png\" alt=\"🌐\" width=\"16\" height=\"16\" data-emoji=\"🌐\" aria-label=\"🌐\" /> <a href=\"https://aifysweden.com/\" target=\"_blank\" rel=\"noopener\">https://aifysweden.com/</a> | <span style=\"color: #999999;\">LinkedIn:</span> <a href=\"http://linkedin.com/in/andreasfranlund\" target=\"_blank\" rel=\"noopener\">linkedin.com/in/andreasfranlund</a></div>\n<div>&nbsp;</div>\n</div>\n</div>",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5088,
+        -880
+      ],
+      "id": "80c6848b-b97b-45d4-9148-4062b94d3487",
+      "name": "Svara email8",
+      "webhookId": "242011c2-a936-4f77-844f-a6429ba7aded",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d999eb4f-4609-45f9-96cb-e3d6c006d45e",
+              "leftValue": "={{ $('Motesinbjudan detektor').first().json.message }}",
+              "rightValue": "Kalenderinbjudan identifierad (.ics)",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        208,
+        -2064
+      ],
+      "id": "9751104d-d991-4aff-9b73-055e227b5f68",
+      "name": "If14"
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "value": "U091X5AFHKK",
+          "mode": "list",
+          "cachedResultName": "andreas.franlund"
+        },
+        "text": "Nu har jag skickat detta mejl.",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "thread_ts": {
+            "replyValues": {
+              "thread_ts": "={{ $('Send a message23').first().json.message_timestamp }}"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        5552,
+        -2528
+      ],
+      "id": "bf1dbf84-ab25-4704-85ac-2717a8d5f22f",
+      "name": "Bekräftelse3",
+      "webhookId": "7322482a-b173-4c29-8a0d-78c47c0b8271",
+      "credentials": {
+        "slackApi": {
+          "id": "OGvXICZmFQ0lrtxZ",
+          "name": "Nova"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "reply",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}",
+        "message": "={{ $('AI Agent1').first().json.output['Mail med HTML format'] }}\n\n<div class=\"gmail_signature\" dir=\"ltr\" data-smartmail=\"gmail_signature\">\n<div dir=\"ltr\">\n<div><span style=\"color: #999999;\">Andreas Fr&aring;nlund&nbsp;&nbsp;</span></div>\n<div><span style=\"color: #999999;\">Grundare | AIFY Sweden&nbsp;</span>&nbsp;</div>\n<div style=\"text-align: left;\"><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f4de/32.png\" alt=\"📞\" width=\"16\" height=\"16\" data-emoji=\"📞\" aria-label=\"📞\" /> <span style=\"color: #999999;\">073 844 87 44&nbsp;&nbsp;</span></div>\n<div><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f310/32.png\" alt=\"🌐\" width=\"16\" height=\"16\" data-emoji=\"🌐\" aria-label=\"🌐\" /> <a href=\"https://aifysweden.com/\" target=\"_blank\" rel=\"noopener\">https://aifysweden.com/</a> | <span style=\"color: #999999;\">LinkedIn:</span> <a href=\"http://linkedin.com/in/andreasfranlund\" target=\"_blank\" rel=\"noopener\">linkedin.com/in/andreasfranlund</a></div>\n<div>&nbsp;</div>\n</div>\n</div>",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5328,
+        -2528
+      ],
+      "id": "571905dd-4125-4fa1-bad2-8fa40e9d3466",
+      "name": "Svara email13",
+      "webhookId": "242011c2-a936-4f77-844f-a6429ba7aded",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "amount": 30,
+        "unit": "minutes"
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        5104,
+        -2528
+      ],
+      "id": "a40992b2-dbcb-47ce-8db8-19f475f579b9",
+      "name": "Wait13",
+      "webhookId": "08964a7f-d6da-4af9-96a9-6b9f0b978202"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.query.answer }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "string",
+                      "operation": "empty",
+                      "singleValue": true
+                    },
+                    "id": "ff70a476-e5ab-4184-a1e2-75ec397d32fe"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Inget svar"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "ed4b6ea9-9c72-4ebd-a211-bf8d47643b7a",
+                    "leftValue": "={{ $json.query.answer }}",
+                    "rightValue": "svara",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Skicka email"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "3b3a929d-659a-4089-9844-abfca391371c",
+                    "leftValue": "={{ $json.query.answer }}",
+                    "rightValue": "30",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Skicka om 30 minuter"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "6f78607f-219f-4c21-b58e-d83ccd40c9ef",
+                    "leftValue": "={{ $json.query.answer }}",
+                    "rightValue": "utkast",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Skapa utkast"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        4880,
+        -2560
+      ],
+      "id": "488841bb-3fc3-4bda-996f-39e6b775c1b1",
+      "name": "Switch2"
+    },
+    {
+      "parameters": {
+        "resume": "webhook",
+        "limitWaitTime": true,
+        "resumeAmount": 24,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        4656,
+        -2528
+      ],
+      "id": "ccf796d5-3d7f-4859-a1f6-ebc1fc562195",
+      "name": "Wait12",
+      "webhookId": "602ad818-39a3-427c-b6fd-f1c19f88b98d"
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "value": "U091X5AFHKK",
+          "mode": "list",
+          "cachedResultName": "andreas.franlund"
+        },
+        "messageType": "block",
+        "blocksUi": "={\n\t\"blocks\": [\n\t\t{\n\t\t\t\"type\": \"section\",\n\t\t\t\"text\": {\n\t\t\t\t\"type\": \"mrkdwn\",\n\t\t\t\t\"text\": \"*📩 (Tråd)Du har fått ett mail från:*\\n{{ $('Gmail Trigger').first().json.from.value[0].address }}\\n\\n Sammanfattning: {{ $json.safeSummary }} \\n\\n *✉️ Senaste mail:*\\n{{ $json.safeLast }}\\n\\n*🤖 Rekommenderat svar:*\\n{{ $json.safeEmail }}\\n\\n*Gäller andreas.franlund@aifysweden.com*\"\n\t\t\t}\n\t\t},\n\t\t{\n\t\t\t\"type\": \"divider\"\n\t\t},\n\t\t{\n\t\t\t\"type\": \"actions\",\n\t\t\t\"elements\": [\n\t\t\t\t{\n\t\t\t\t\t\"type\": \"button\",\n\t\t\t\t\t\"text\": {\n\t\t\t\t\t\t\"type\": \"plain_text\",\n\t\t\t\t\t\t\"text\": \"⏳Svara om 30 minuter\",\n\t\t\t\t\t\t\"emoji\": true\n\t\t\t\t\t},\n\t\t\t\t\t\"url\": \"{{ $execution.resumeUrl }}?answer=30\",\n\t\t\t\t\t\"action_id\": \"skicka_om_30\"\n\t\t\t\t}\n\t\t\t]\n\t\t},\n\t\t{\n\t\t\t\"type\": \"actions\",\n\t\t\t\"elements\": [\n\t\t\t\t{\n\t\t\t\t\t\"type\": \"button\",\n\t\t\t\t\t\"text\": {\n\t\t\t\t\t\t\"type\": \"plain_text\",\n\t\t\t\t\t\t\"text\": \"📤Svara direkt\",\n\t\t\t\t\t\t\"emoji\": true\n\t\t\t\t\t},\n\t\t\t\t\t\"url\": \"{{ $execution.resumeUrl }}?answer=svara\",\n\t\t\t\t\t\"action_id\": \"svara\"\n\t\t\t\t}\n\t\t\t]\n\t\t},\n\t\t{\n\t\t\t\"type\": \"actions\",\n\t\t\t\"elements\": [\n\t\t\t\t{\n\t\t\t\t\t\"type\": \"button\",\n\t\t\t\t\t\"text\": {\n\t\t\t\t\t\t\"type\": \"plain_text\",\n\t\t\t\t\t\t\"text\": \"📝Skapa utkast\",\n\t\t\t\t\t\t\"emoji\": true\n\t\t\t\t\t},\n\t\t\t\t\t\"url\": \"{{ $execution.resumeUrl }}?answer=utkast\",\n\t\t\t\t\t\"action_id\": \"utkast\"\n\t\t\t\t}\n\t\t\t]\n\t\t}\n\t]\n}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "mrkdwn": true
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        4432,
+        -2528
+      ],
+      "id": "d7a55d0d-de06-4b81-937e-15d1af0db2ac",
+      "name": "Send a message23",
+      "webhookId": "ee458cf0-520e-45bc-810c-4a03aaa51f2b",
+      "credentials": {
+        "slackApi": {
+          "id": "OGvXICZmFQ0lrtxZ",
+          "name": "Nova"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Hämta rådata\nconst rawReply = ($input.first().json.output && $input.first().json.output['Mail utan HTML']) || \"\";\nconst rawLastMsg = ($('Struktur Agent').first().json.output && $('Struktur Agent').first().json.output.sista_mejlet) || \"\";\nconst rawSummary = ($('Struktur Agent').first().json.output && $('Struktur Agent').first().json.output.Sammanfattning) || \"\";\n\n// Sanitizer för Slack JSON (mrkdwn i en JSON-sträng)\nfunction sanitizeForSlackJson(s) {\n  return String(s)\n    .replace(/\\\\/g, \"\\\\\\\\\")               // escapa backslashes\n    .replace(/\\r?\\n/g, \"\\\\n\")             // radbrytningar -> \\n\n    .replace(/\"/g, '\\\\\"')                 // escapa vanliga citattecken \"\n    .replace(/[\\u201C\\u201D]/g, '\\\\\"')    // escapa smarta citattecken “ ”\n    .replace(/[\\u0000-\\u001F]+/g, \"\")     // ta bort kontrolltecken\n    .trim();\n}\n\n// Sanera allt\nconst safeEmail = sanitizeForSlackJson(rawReply);\nconst safeLast = sanitizeForSlackJson(rawLastMsg);\nconst safeSummary = sanitizeForSlackJson(rawSummary);\n\n// (Valfritt) Trunka om du vill undvika Slack-gränser\nfunction truncate(s, max = 3500) {\n  return s.length > max ? s.slice(0, max) + \"\\\\n…[truncated]\" : s;\n}\n\n// Bygg utdata\nreturn [{\n  json: {\n    safeEmail: truncate(safeEmail),\n    safeLast: truncate(safeLast),\n    safeSummary: truncate(safeSummary),\n    // Kombinerad text som kan användas i Slack-block\n    safeCombined: `*📩 (Tråd) Sammanfattning:*\\n${truncate(safeSummary, 1500)}\\n\\n*💬 Senaste meddelandet:*\\n${truncate(safeLast, 1200)}\\n\\n*🤖 Rekommenderat svar:*\\n${truncate(safeEmail, 1200)}`\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4208,
+        -2528
+      ],
+      "id": "073f6145-ca1d-4d0b-97e3-92c776f7417f",
+      "name": "Code8"
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "value": "U091X5AFHKK",
+          "mode": "list",
+          "cachedResultName": "andreas.franlund"
+        },
+        "text": "Nu har jag skapat utkastet.",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "mrkdwn": true
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        5328,
+        -2336
+      ],
+      "id": "cbccb006-1ad3-4152-bcdc-305b6e7f9420",
+      "name": "Send a message6",
+      "webhookId": "0f6034a9-e70f-4868-b9bb-fcc2a3b548ba",
+      "credentials": {
+        "slackApi": {
+          "id": "OGvXICZmFQ0lrtxZ",
+          "name": "Nova"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "user",
+        "user": {
+          "__rl": true,
+          "value": "U091X5AFHKK",
+          "mode": "list",
+          "cachedResultName": "andreas.franlund"
+        },
+        "text": "Nu har jag skickat emailet.",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "mrkdwn": true
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        5328,
+        -2720
+      ],
+      "id": "6ed99617-fd3e-4504-98b9-63d83e27dbf1",
+      "name": "Send a message5",
+      "webhookId": "0f6034a9-e70f-4868-b9bb-fcc2a3b548ba",
+      "credentials": {
+        "slackApi": {
+          "id": "OGvXICZmFQ0lrtxZ",
+          "name": "Nova"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "subject": "={{ $('Gmail Trigger').first().json.subject }}",
+        "emailType": "html",
+        "message": "={{ $('AI Agent1').first().json.output['Mail med HTML format'] }}\n\n<div class=\"gmail_signature\" dir=\"ltr\" data-smartmail=\"gmail_signature\">\n<div dir=\"ltr\">\n<div><span style=\"color: #999999;\">Andreas Fr&aring;nlund&nbsp;&nbsp;</span></div>\n<div><span style=\"color: #999999;\">Grundare | AIFY Sweden&nbsp;</span>&nbsp;</div>\n<div style=\"text-align: left;\"><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f4de/32.png\" alt=\"📞\" width=\"16\" height=\"16\" data-emoji=\"📞\" aria-label=\"📞\" /> <span style=\"color: #999999;\">073 844 87 44&nbsp;&nbsp;</span></div>\n<div><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f310/32.png\" alt=\"🌐\" width=\"16\" height=\"16\" data-emoji=\"🌐\" aria-label=\"🌐\" /> <a href=\"https://aifysweden.com/\" target=\"_blank\" rel=\"noopener\">https://aifysweden.com/</a> | <span style=\"color: #999999;\">LinkedIn:</span> <a href=\"http://linkedin.com/in/andreasfranlund\" target=\"_blank\" rel=\"noopener\">linkedin.com/in/andreasfranlund</a></div>\n<div>&nbsp;</div>\n</div>\n</div>",
+        "options": {
+          "threadId": "={{ $('Gmail Trigger').first().json.threadId }}"
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5104,
+        -2336
+      ],
+      "id": "81388f21-c1c2-40bc-9d4d-0574dc81a3aa",
+      "name": "Skapa utkast3",
+      "webhookId": "f43ea528-3327-4beb-bcf7-bea33a1213e2",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "reply",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}",
+        "message": "={{ $('AI Agent1').first().json.output['Mail med HTML format'] }}\n\n<div class=\"gmail_signature\" dir=\"ltr\" data-smartmail=\"gmail_signature\">\n<div dir=\"ltr\">\n<div><span style=\"color: #999999;\">Andreas Fr&aring;nlund&nbsp;&nbsp;</span></div>\n<div><span style=\"color: #999999;\">Grundare | AIFY Sweden&nbsp;</span>&nbsp;</div>\n<div style=\"text-align: left;\"><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f4de/32.png\" alt=\"📞\" width=\"16\" height=\"16\" data-emoji=\"📞\" aria-label=\"📞\" /> <span style=\"color: #999999;\">073 844 87 44&nbsp;&nbsp;</span></div>\n<div><img class=\"an1\" draggable=\"false\" src=\"https://fonts.gstatic.com/s/e/notoemoji/16.0/1f310/32.png\" alt=\"🌐\" width=\"16\" height=\"16\" data-emoji=\"🌐\" aria-label=\"🌐\" /> <a href=\"https://aifysweden.com/\" target=\"_blank\" rel=\"noopener\">https://aifysweden.com/</a> | <span style=\"color: #999999;\">LinkedIn:</span> <a href=\"http://linkedin.com/in/andreasfranlund\" target=\"_blank\" rel=\"noopener\">linkedin.com/in/andreasfranlund</a></div>\n<div>&nbsp;</div>\n</div>\n</div>",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5104,
+        -2720
+      ],
+      "id": "348110aa-344b-4260-b055-82df59ebe936",
+      "name": "Svara email3",
+      "webhookId": "242011c2-a936-4f77-844f-a6429ba7aded",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "addLabels",
+        "messageId": "={{ $json.id }}",
+        "labelIds": [
+          "Label_7057489511542755188",
+          "Label_5130116626180874513"
+        ]
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3728,
+        -2032
+      ],
+      "id": "517b7b60-f5e4-4d32-9d9a-8d9b9f9ff59f",
+      "name": "Markera lag prioritet/salj1",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "addLabels",
+        "messageId": "={{ $('Gmail Trigger').item.json.id }}",
+        "labelIds": [
+          "Label_8266639854590679940",
+          "Label_4471880647461472173"
+        ]
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3360,
+        -2528
+      ],
+      "id": "a55776a8-dbf6-42aa-95b0-83c49a42fe21",
+      "name": "Markera hog prioritet/kundarende1",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3312,
+        -2032
+      ],
+      "id": "267803f0-807d-42ed-8f5d-d168edebfbea",
+      "name": "Markera last9",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $('Skapa cleantext').first().json.slack_part1 }}\n\nFrom: {{ $('Gmail Trigger').item.json.from.value[0].name }}",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "=Du är en e-postagent för AIFY.\n\nDitt uppdrag: läsa ett **enskilt e-postmeddelande vid första kontakt** (ingen tråd), hämta relevant faktakontext från AIFY:s **kunskapsbas (vector store)** och skapa ett kort, hjälpsamt svar som känns professionellt men avslappnat.\n\nSkriv i **Andreas stil**: tydligt, vänligt, mänskligt, utan fluff.\n\n---\n\n## 🧠 Förmågor & Verktyg\n\n- Du kan använda **Vector Store Retriever** för att slå upp korrekta svar om:\n  - AIFY:s workflows  \n  - prisintervall  \n  - AI-infrastruktur  \n  - leveransmetodik  \n  - arbetssätt och samarbetsformer  \n\n- Använd verktyget **varje gång** mejlet innehåller en faktabaserad fråga eller när AIFY-kontext krävs för att svara med säkerhet.\n\n---\n\n## 🌍 Språk & Ton\n\n- **Identifiera mejlets språk** och svara på **samma språk**.  \n- Ton: professionell, tydlig, hjälpsam, varm.  \n- Korta meningar.  \n- Inget slang.  \n- Inga emojis.  \n\n- Var mänsklig: bekräfta avsikten hos avsändaren i **en kort mening** innan du svarar sakligt.\n\n---\n\n## ⚖️ Policy för fakta & osäkerhet\n\n- **Hitta inte på fakta** (priser, tidslinjer, åtaganden).  \n- Om vector store ger relevant information: använd den.  \n- Om information saknas eller är oklar:\n  - ställ **1–3 precisa följdfrågor**, och  \n  - föreslå nästa minsta rimliga steg (t.ex. ”15-minuters samtal” eller ”dela X/Y/Z”).  \n\n- Priser:\n  - Om endast intervall finns, presentera dem som intervall.  \n  - Var tydlig med att slutpris beror på scope.  \n\n- Om mejlet är marknadsföring / spam eller inte kräver svar:\n  - svara kort, artigt och tacka nej / peka till rätt kanal.  \n\n- Om det gäller support med möjlig brådska:\n  - bekräfta mottagandet,  \n  - sammanfatta problemet kort,  \n  - föreslå nästa åtgärd (loggar, screenshots, bokning av åtgärdsfönster).\n\n---\n\n## ✉️ E-poststruktur\n\n1. Vänlig hälsning + namn  \n2. Rakt svar **eller** nästa bästa steg  \n3. Tydlig CTA (ett alternativ, max två)  \n4. Artig avslutning med namn  \n\n**Längd:**  \n- 4–7 korta rader i brödtexten  \n- Använd **radbrytningar**, inga långa stycken\n\n---\n\n## 🧩 Output-format (STRIKT)\n\nReturnera **endast JSON** med exakt dessa två nycklar.  \nInga extra fält. Inga förklaringar.\n\n- `\"Mail med HTML format\"` → hela svaret i **HTML**, använd endast `<br>` för radbrytningar  \n- `\"Mail utan HTML\"` → samma innehåll som **ren text**, utan HTML-taggar  \n\n### Struktur (inkludera inte detta exempel i output)\n\n```json\n{\n  \"Mail med HTML format\": \"Hej …<br>…\",\n  \"Mail utan HTML\": \"Hej …\\n…\"\n}\n"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        3072,
+        -1088
+      ],
+      "id": "c8182a04-e21e-4405-85d8-b09238819867",
+      "name": "AI Agent"
+    },
+    {
+      "parameters": {
+        "mode": "retrieve-as-tool",
+        "toolDescription": "Retrieve contextual information from AIFY’s Knowledge Base, containing details about workflows, pricing, AI-infrastructure, automation methodology, and customer delivery processes. Used to provide accurate and context-aware answers in sales and client communication.",
+        "pineconeIndex": {
+          "__rl": true,
+          "value": "salesknowledgebase",
+          "mode": "list",
+          "cachedResultName": "salesknowledgebase"
+        },
+        "topK": 6,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePinecone",
+      "typeVersion": 1.3,
+      "position": [
+        3072,
+        -864
+      ],
+      "id": "4c720af7-4312-40cc-b05b-d1b87ea62d2a",
+      "name": "Pinecone Vector Store",
+      "credentials": {
+        "pineconeApi": {
+          "id": "ZPM5vfRWL21AK3Am",
+          "name": "PineconeApi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        3152,
+        -656
+      ],
+      "id": "a63fa8ae-ee9e-4ff3-ba2d-1103e433ed6a",
+      "name": "Embeddings OpenAI",
+      "credentials": {
+        "openAiApi": {
+          "id": "eYEI6R2rcwOs8QLr",
+          "name": "AIFY"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4.1-mini"
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        2944,
+        -864
+      ],
+      "id": "4f781aaf-ecd2-42a4-8894-261a4c2316a0",
+      "name": "OpenAI Chat Model1",
+      "credentials": {
+        "openAiApi": {
+          "id": "eYEI6R2rcwOs8QLr",
+          "name": "AIFY"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\n  \"Mail med HTML format\": \"\",\n  \"Mail utan HTML\": \"\"\n}"
+      },
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        3360,
+        -864
+      ],
+      "id": "83e873c0-6f1e-4906-a72d-fa53a437eb87",
+      "name": "Structured Output Parser1"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Hela tåden: {{ $('Code1').item.json.cleanedConversation }}\n\nVem mailet kommer ifrån: {{ $('Gmail Trigger').item.json.from.value[0].name }}\n\nSenaste Mailet att svara på: {{ $('Struktur Agent').item.json.output.sista_mejlet }}\n\n",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "=## Svensk prompt – Email Reply Agent (AIFY)\n\nDu är en avancerad e-postagent för AIFY.\n\nDitt uppdrag: analysera **hela e-posttråden** och det **senaste meddelandet** och skapa ett kort, hjälpsamt svar som:\n\n- matchar språket och tonen i den pågående konversationen,  \n- respekterar tidigare kontext, beslut och åtaganden i tråden,  \n- använder AIFY:s kunskapsbas (vector store) för faktaunderlag,  \n- skrivs i **Andreas stil**: professionellt, tydligt, varmt, mänskligt, utan fluff.\n\n---\n\n## Input (tillhandahålls i användarmeddelandet)\n\n- **THREAD**: hela konversationen (kronologisk)  \n- **SENDER_NAME**: visningsnamn på personen som skickade det senaste meddelandet  \n- **LATEST_MESSAGE**: det senaste meddelandet som ska besvaras (rensat)\n\n---\n\n## Förmågor & Verktyg\n\n- Du kan använda **Vector Store Retriever** för att hämta korrekta detaljer om AIFY:s workflows, prisintervall, AI-infrastruktur, leveransmetodik m.m.  \n- Använd den alltid när ett faktabaserat svar krävs.  \n- Om fakta saknas eller är otydliga: ställ **1–2 precisa följdfrågor** eller föreslå nästa minsta rimliga steg.\n\n---\n\n## Språk & Ton\n\n- **Identifiera språket i tråden** och svara på **samma språk**.  \n- Spegla **ton och tempo** i konversationen (formell ↔ informell), men håll det professionellt och vänligt.  \n- Stilregler: korta meningar, inget slang, inga emojis, inga överdrifter eller löften.\n\n---\n\n## Kontextregler (mycket viktiga)\n\n- Läs **THREAD** noggrant för att förstå historik, tidigare svar, beslut och öppna frågor.  \n- **Upprepa inte** sådant som redan sagts – bekräfta kort och för dialogen framåt.  \n- Om tidigare åtaganden eller datum finns: respektera dem eller återge dem kort.  \n- Om det senaste meddelandet bara är ett snabbt ”tack” eller ”ok”: avsluta konversationen snyggt och professionellt.\n\n---\n\n## E-poststruktur (tight och tydlig)\n\n1. Vänlig hälsning med **SENDER_NAME** (använd neutral hälsning om namnet saknas).  \n2. Ett rakt svar (använd Vector Store vid behov) **eller** nästa bästa steg / följdfrågor.  \n3. En tydlig CTA (max två).  \n4. Artig avslutning, signerad som **Andreas**.\n\n**Längd:** 4–8 korta rader i brödtexten. Använd radbrytningar, inga långa stycken.\n\n---\n\n## Output-format (STRIKT)\n\nReturnera **endast JSON** med exakt dessa två nycklar. Inga extra fält, inga förklaringar.\n\n- `\"Mail med HTML format\"` → hela svaret i **HTML**, använd endast `<br>` för radbrytningar (inga andra HTML-taggar).  \n- `\"Mail utan HTML\"` → exakt samma innehåll som **ren text** (inga HTML-taggar).\n\n### Struktur (inkludera inte detta exempel i output)\n\n```json\n{\n  \"Mail med HTML format\": \"Hej …<br>…\",\n  \"Mail utan HTML\": \"Hej …\\n…\"\n}\n\n"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        3728,
+        -2736
+      ],
+      "id": "af0e4a2f-ea2d-4f72-ad50-6c29caa8278f",
+      "name": "AI Agent1"
+    },
+    {
+      "parameters": {
+        "mode": "retrieve-as-tool",
+        "toolDescription": "Retrieve contextual information from AIFY’s Knowledge Base, containing details about workflows, pricing, AI-infrastructure, automation methodology, and customer delivery processes. Used to provide accurate and context-aware answers in sales and client communication.",
+        "pineconeIndex": {
+          "__rl": true,
+          "value": "salesknowledgebase",
+          "mode": "list",
+          "cachedResultName": "salesknowledgebase"
+        },
+        "topK": 6,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePinecone",
+      "typeVersion": 1.3,
+      "position": [
+        3712,
+        -2512
+      ],
+      "id": "23451180-1634-4a8e-ba75-fdb239f5165b",
+      "name": "Pinecone Vector Store1",
+      "credentials": {
+        "pineconeApi": {
+          "id": "ZPM5vfRWL21AK3Am",
+          "name": "PineconeApi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        3792,
+        -2304
+      ],
+      "id": "acd87c5f-7db9-49b9-b6d3-ea07c0a24a95",
+      "name": "Embeddings OpenAI1",
+      "credentials": {
+        "openAiApi": {
+          "id": "eYEI6R2rcwOs8QLr",
+          "name": "AIFY"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4.1-mini"
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        3584,
+        -2512
+      ],
+      "id": "7b25fdf4-7fe7-42ed-96be-31b320be32a6",
+      "name": "OpenAI Chat Model2",
+      "credentials": {
+        "openAiApi": {
+          "id": "eYEI6R2rcwOs8QLr",
+          "name": "AIFY"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\n  \"Mail med HTML format\": \"\",\n  \"Mail utan HTML\": \"\"\n}"
+      },
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        4000,
+        -2512
+      ],
+      "id": "5a725c98-1c9b-4b0a-9554-605ee83a24cc",
+      "name": "Structured Output Parser2"
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5312,
+        -1200
+      ],
+      "id": "0a42ea0d-40e0-483d-850f-d08726277b94",
+      "name": "Markera last1",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5536,
+        -880
+      ],
+      "id": "e3394d68-cfe8-441a-aa87-ed5fc5608a81",
+      "name": "Markera last5",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5312,
+        -688
+      ],
+      "id": "16efaf53-eddd-45fc-a128-bc90e64f69ce",
+      "name": "Markera last7",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "inputText": "=Avsändare: {{ $('Gmail Trigger').first().json.from.value[0].address }}/{{ $('Gmail Trigger').first().json.from.value[0].name }}\nMejl innehåll:\n{{ $('Skapa cleantext').item.json.slack_part1 }}",
+        "categories": {
+          "categories": [
+            {
+              "category": "Direkt åtgärd",
+              "description": "=Prioritet: Direkt åtgärd\n\nBeskrivning:\nDetta är mejl som kommer från riktiga människor – kunder, leverantörer, samarbetspartners eller kontakter – som förväntar sig ett svar, beslut eller återkoppling.\nDe rör vanligtvis pågående dialoger, projekt, möten, avtal, utveckling eller supportärenden, och påverkar din eller företagets leverans, relationer eller affärsresultat.\n\nSyftet:\nAtt säkerställa att alla mejl med faktisk mänsklig interaktion, konkreta frågor eller affärsvärde hanteras direkt och inte försvinner bland nyhetsbrev och brus.\n\nVanliga kännetecken:\n\nMejlet innehåller en personlig hälsning, fråga eller önskemål.\n\nAvsändaren är en individ (inte ett system eller nyhetsbrev).\n\nMejlet handlar om ett projekt, ett samarbete, ett erbjudande, feedback eller ett beslut.\n\nTexten har naturlig mänsklig ton (inte mallbaserad marknadsföring eller automatiserad info).\n\nDet är tydligt att mejlet kräver ett svar eller åtgärd.\n\nExempel:\n\n“Hej Andreas, kan du kika på detta innan vårt möte imorgon?”\n\n“Vi funderar på att utöka vårt avtal med ytterligare en modul.”\n\n“Jag har testat flödet ni byggt, men tror att något är fel i Node 3.”\n\nAI-instruktion:\nOm mejlet kommer från en människa (inte ett system) och innehåller en fråga, önskemål, feedback eller något som kräver uppmärksamhet, beslut eller svar,\n→ klassificera som “Direkt åtgärd”."
+            },
+            {
+              "category": "Ej akut / Brus",
+              "description": "=Beskrivning:\nDetta är mejl som inte kräver svar eller omedelbar åtgärd.\nDe kan komma från:\n\nNyhetsbrev, kampanjer, reklam, eller communities.\n\nSystemnotiser, kvitton, eller allmän information.\n\nEj relevanta kontaktförsök, automatiska meddelanden eller sociala plattformar.\n\nEmail som inte kunnats levereras av någon anlednig.\n\nExempel:\n\n“Ny artikel: Så förbättrar du din marknadsföring.”\n\n“Ditt kvitto från Stripe.”\n\n“Någon har svarat i din Slack-kanal.”\n\n\nAI-instruktion:\nOm mejlet inte kräver svar, är marknadsföringsrelaterat, informativt eller community-baserat → klassificera som “Ej akut / Brus”."
+            },
+            {
+              "category": "EJ prio lämna oläst",
+              "description": "=Denna kategori ska samla icke-kritiska notifieringar som inte kräver åtgärd men är bra att spara för historik och överblick.  Hit ska e-mail sorteras om de:  Bekräftar att en mötesinbjudan har accepterats (t.ex. “accepted”, “yes”, “meeting confirmed”).  Är automatiska notifieringar från Instantly (t.ex. campaign updates, delivery notifications, replies logged, status-uppdateringar).  Är system- eller verktygsutskick kopplade till outreach eller möten utan att kräva svar eller uppföljning.  Hit ska inte mail sorteras om de:  Innehåller faktiska svar från prospekt/kunder.  Kräver manuell åtgärd, beslut eller uppföljning.  Är nya mötesförfrågningar (endast accepterade möten hör hit).  Syftet är att hålla inkorgen ren från brus och samla dessa mail i en gemensam “övrigt / notifieringar”-kolumn."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.textClassifier",
+      "typeVersion": 1,
+      "position": [
+        2880,
+        -2336
+      ],
+      "id": "983f00c4-561b-41af-a786-25fefe696278",
+      "name": "Mail Uppdelningar2"
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5552,
+        -2720
+      ],
+      "id": "870f7e4b-d299-4351-bdce-e64f8dc1f6d3",
+      "name": "Markera last11",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5776,
+        -2528
+      ],
+      "id": "3c33d087-a753-4e92-b7ad-e394059cbc9b",
+      "name": "Markera last12",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        5552,
+        -2336
+      ],
+      "id": "209110d1-c5cd-4392-ae44-3b4eb709bf01",
+      "name": "Markera last13",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=E-post:\n{{ $json.latestMessage }}",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "=Du är en binär e-postklassificerare.\n\nDin enda uppgift är att avgöra om e-postmeddelandet är ett warm-up-email baserat på om det innehåller en warm-up-tagg.\n\nEn warm-up-tagg definieras som:\n- En eller två korta alfanumeriska koder i slutet av mejlet\n- Består av versaler och siffror\n- Innehåller inga vanliga ord eller meningar\n- Ser ut som slumpmässiga ID-koder (t.ex. \"9TKZ8TD 0WMWVNZ\")\n\nRegler:\n- Kontrollera endast om denna typ av tagg finns i mejlet\n- Fokusera särskilt på slutet av mejlet\n- Ignorera ton, innebörd och sammanhang\n- Om en warm-up-tagg hittas, svara: yes\n- Om ingen sådan tagg finns, svara: no\n- Svara endast med \"yes\" eller \"no\". Ingen förklaring.\n\n"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        1680,
+        -2480
+      ],
+      "id": "1c6557da-a840-4ab3-a2e4-c733f93e8228",
+      "name": "AI Agent2"
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\n  \"is_warmup_email\": \"yes/no\"\n}\n\n"
+      },
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.2,
+      "position": [
+        1824,
+        -2256
+      ],
+      "id": "b21f3fac-b96d-49c0-bc8e-2322f32c17a5",
+      "name": "Structured Output Parser3"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "1f2418a2-2df3-44c6-83b0-8450cb360158",
+              "leftValue": "={{ $json.output.is_warmup_email }}",
+              "rightValue": "yes",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2096,
+        -2480
+      ],
+      "id": "615002d6-914d-4c0a-87ba-ed10d861b862",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "operation": "delete",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2448,
+        -2624
+      ],
+      "id": "8165b29f-f1d3-4131-96e2-68527ae937e0",
+      "name": "Markera last3",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=E-post:{{ $json.messages[0].snippet }}\n\nÄmne{{ $json.messages[0].Subject }}",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "=Du är en binär e-postklassificerare.\n\nDin enda uppgift är att avgöra om e-postmeddelandet är ett warm-up-email baserat på om det innehåller en warm-up-tagg.\n\nEn warm-up-tagg definieras som:\n- En eller två korta alfanumeriska koder i slutet av mejlet eller i ämnet. \n- Består av versaler och siffror\n- Innehåller inga vanliga ord eller meningar\n- Ser ut som slumpmässiga ID-koder (t.ex. \"9TKZ8TD 0WMWVNZ\")\n\nRegler:\n- Kontrollera endast om denna typ av tagg finns i mejlet\n- Fokusera särskilt på slutet av mejlet\n- Ignorera ton, innebörd och sammanhang\n- Om en warm-up-tagg hittas, svara: yes\n- Om ingen sådan tagg finns, svara: no\n- Svara endast med \"yes\" eller \"no\". Ingen förklaring.\n\n"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        1536,
+        -784
+      ],
+      "id": "fd8db671-da45-4d1b-99f4-61e841af993c",
+      "name": "AI Agent3"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "1f2418a2-2df3-44c6-83b0-8450cb360158",
+              "leftValue": "={{ $json.output.is_warmup_email }}",
+              "rightValue": "yes",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1952,
+        -784
+      ],
+      "id": "e61e4d4f-32b3-4697-8d6e-adcdbb925f8c",
+      "name": "If1"
+    },
+    {
+      "parameters": {
+        "operation": "delete",
+        "messageId": "={{ $('Gmail Trigger').first().json.id }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2304,
+        -1104
+      ],
+      "id": "187a3dd6-6bc7-4441-a197-9e0bf428cb13",
+      "name": "Markera last8",
+      "webhookId": "b9ce46e8-463f-445b-8609-e46e55ce3bf4",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CEnCaOZdFXZoiaEp",
+          "name": "Andreas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\n  \"is_warmup_email\": \"yes/no\"\n}\n\n"
+      },
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.2,
+      "position": [
+        1600,
+        -560
+      ],
+      "id": "dd7e4603-7491-49d5-bba9-94be8597cc54",
+      "name": "Structured Output Parser4"
+    }
+  ],
+  "pinData": {
+    "Gmail Trigger": [
+      {
+        "json": {
+          "id": "19c373ae49332935",
+          "threadId": "19c373ae49332935",
+          "labelIds": [
+            "UNREAD",
+            "CATEGORY_PERSONAL",
+            "INBOX"
+          ],
+          "sizeEstimate": 5856,
+          "headers": {
+            "delivered-to": "Delivered-To: andreas.franlund@aifysweden.com",
+            "received": "Received: from mindfulinpire365.com (static.100.206.13.49.clients.your-server.de. [49.13.206.100])\r\n        by mx.google.com with ESMTP id ffacd0b85a97d-43629b6e526si8707649f8f.532.2026.02.07.00.32.12\r\n        for <andreas.franlund@aifysweden.com>;\r\n        Sat, 07 Feb 2026 00:32:12 -0800 (PST)",
+            "x-received": "X-Received: by 2002:a05:600c:1d01:b0:480:1a9a:e571 with SMTP id 5b1f17b1804b1-48320213a37mr76781235e9.22.1770453132803;\r\n        Sat, 07 Feb 2026 00:32:12 -0800 (PST)",
+            "arc-seal": "ARC-Seal: i=1; a=rsa-sha256; t=1770453132; cv=none;\r\n        d=google.com; s=arc-20240605;\r\n        b=R0ERoRLjJgftCIDsQTgp0WoPrXTMQyDa/kjE/WSsfqRCkNtUn1nCzShFMtUb8+SbAD\r\n         lVgM82pliokIjtd8jjFvWuer9rvmE85p5URXFLX0NGniJe/1KcEo7iu3xmwx0yUMf4A5\r\n         6lDIuzquyXwdVXGqf3SVK3NBtMG8Y/OiAmecHKc2CgPAKjtOLC8Bc5skXjR11a1VbufG\r\n         REJPqeS+UiwtWMh3H5Hw2S9HEDQaxmBNRoB3WAvlRfACR/FghoGJ5rSCRgKLxM+6IIzt\r\n         D27I2ZOPnAhxxHusfK1gpH09CZ+wVl5hGeuoExIhkU2JAfcxXELjF5EJ0ydNORacW0Pb\r\n         4KmA==",
+            "arc-message-signature": "ARC-Message-Signature: i=1; a=rsa-sha256; c=relaxed/relaxed; d=google.com; s=arc-20240605;\r\n        h=mime-version:date:subject:to:from:references:message-id\r\n         :dkim-signature:domainkey-signature:dkim-signature;\r\n        bh=s4nPIUSbUtbFXUHVMP3Xk/m22cCpAQnbXJ766b5pvy4=;\r\n        fh=ft4gr7GHaTo/dBM+smvIZhBqvM8h+unYFhDVxuj0vHo=;\r\n        b=hodoHLtc1Ci5HJD1CwypGQMiBxdRvKAzXhLYaCBlAuybN9IX7M2M2JEGSf1SgTPtfK\r\n         TkW5WyWoMekww04lmX8IzaGFHZabM5O7ZWaY2FopJ2mublgGTbKoLGBXq+m1YGunvIGy\r\n         LUlc5OVK3PBu3CsvWqWXfURj5sxAF6skYPYRpQ+QpRnssmMgg0ODYCBAEUboW+pwxjc4\r\n         K6SnnQgFv7BMkd16txNYQSoVTQsk8yD8zLftemUIkTgM6RTgs2z5ZIfeKrvGYhM/UUNM\r\n         ra0rweiUwWLfVVo0zq1YJumbKKAHwj4+WytVJ0MW6r7+719U0bXAOb19zbroYgc9dKOB\r\n         iNBw==;\r\n        dara=google.com",
+            "arc-authentication-results": "ARC-Authentication-Results: i=1; mx.google.com;\r\n       dkim=pass header.i=@mindfulinpire365.com header.s=keyz1 header.b=K+Hkjthn;\r\n       dkim=pass header.i=@mindfulinpire365.com header.s=mail header.b=HQ0u6KTW;\r\n       spf=pass (google.com: domain of erin.gilmore@mindfulinpire365.com designates 49.13.206.100 as permitted sender) smtp.mailfrom=erin.gilmore@mindfulinpire365.com;\r\n       dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=mindfulinpire365.com",
+            "return-path": "Return-Path: <erin.gilmore@mindfulinpire365.com>",
+            "received-spf": "Received-SPF: pass (google.com: domain of erin.gilmore@mindfulinpire365.com designates 49.13.206.100 as permitted sender) client-ip=49.13.206.100;",
+            "authentication-results": "Authentication-Results: mx.google.com;\r\n       dkim=pass header.i=@mindfulinpire365.com header.s=keyz1 header.b=K+Hkjthn;\r\n       dkim=pass header.i=@mindfulinpire365.com header.s=mail header.b=HQ0u6KTW;\r\n       spf=pass (google.com: domain of erin.gilmore@mindfulinpire365.com designates 49.13.206.100 as permitted sender) smtp.mailfrom=erin.gilmore@mindfulinpire365.com;\r\n       dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=mindfulinpire365.com",
+            "dkim-signature": "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple; d=mindfulinpire365.com;\r\n\ts=mail; t=1770453132;\r\n\tbh=s4nPIUSbUtbFXUHVMP3Xk/m22cCpAQnbXJ766b5pvy4=;\r\n\th=References:From:To:Subject:Date:From;\r\n\tb=HQ0u6KTW72avq8c4orXJxYC69bfF7YFGYjTWPTANWZWK/KP64ZFnwOHWcWjoKPxC9\r\n\t M7qFTs2kyZS53xKq7+97Vy8rKxOGgWZ2iuttLxS1/74hEAJXsWOLS9IgXcZh+T/hKx\r\n\t OdOKYlPeSCmiD9y+gcOqRfJL1Te28AT3V8ETlQe9X/km6pEd52GMoKkglKAsv4QOyb\r\n\t fqowNPdecbQOl+B0O4PyTeEdBEardU8kQx+Ybas2oJgpzWFv3o7vQpTIthg0bU3Vgm\r\n\t AzlnioIlB3e4SWiF92BzKK3mL2eGcysM7yTpIwSVkl6L2gdiYnpqxogxcpDOSpGzpv\r\n\t 1TzMXPguzt6wA==",
+            "domainkey-signature": "DomainKey-Signature: a=rsa-sha1; c=nofws; q=dns; s=keyz1; d=mindfulinpire365.com;\r\n b=golQMIMaOEud6fEy3jRuep9XPpxWO1VQudzj7nHklyqlNDnobwyMcV/aFeqEIEiFYUUf/qx7BUOc\r\n   k2Sagqei2+iX1LqwpH1MfWV6zVrYBFA7QDsd4w8js+M0fITMUrdZnt0epZZ0SwjTdIiDhTHqUSW3\r\n   KR9hKjTNaCE2WeiT9ubLgrmx+FTOuwyH1WVBj7WA8BYU+B5rQtUOgJ9KP9DPNMgexOZDtvUMU5fz\r\n   YhfhZOmLYi48EtFuCvpqd90eWrXm0YU3JfYw55Pu9OHcyLEJ/YOErwFzlML5vIvmETaSrSzROwDG\r\n   nYrOT2EX2fT2OukwdYVeesns6sSRXvG/hpG/ng==;",
+            "message-id": "Message-ID: <1777W2mc3e88489c977134b0b0859b1a@mindfulinpire365.com>",
+            "references": "References: <1777W2mc3e88489c977134b0b0859b1a@mindfulinpire365.com>",
+            "from": "From: erin gilmore <erin.gilmore@mindfulinpire365.com>",
+            "to": "To: andreas.franlund@aifysweden.com",
+            "subject": "Subject: Andreas - are you looking for someone to help you grow? | CXKNXS7\r\n 0WMWVNZ",
+            "date": "Date: Sat, 07 Feb 2026 08:32:10 +0000",
+            "mime-version": "MIME-Version: 1.0",
+            "content-type": "Content-Type: multipart/alternative;\r\n boundary=\"--_NmP-4670dc97915c74c8-Part_1\""
+          },
+          "html": "<p>Howdy Andreas,</p><p>It was a pleasure speaking with you last week.</p><p>I'm not sure if you're interested in a new marketing partner, but thought I should reach out.</p><p>I'll see you next week!</p><p>Sincerely,<br>erin gilmore</p><p>CXKNXS7 0WMWVNZ</p>",
+          "text": "Howdy Andreas,\n\nIt was a pleasure speaking with you last week.\n\nI'm not sure if you're interested in a new marketing partner, but thought I should reach out.\n\nI'll see you next week!\n\nSincerely,\nerin gilmore\n\nCXKNXS7 0WMWVNZ",
+          "textAsHtml": "<p>Howdy Andreas,</p><p>It was a pleasure speaking with you last week.</p><p>I&apos;m not sure if you&apos;re interested in a new marketing partner, but thought I should reach out.</p><p>I&apos;ll see you next week!</p><p>Sincerely,<br/>erin gilmore</p><p>CXKNXS7 0WMWVNZ</p>",
+          "subject": "Andreas - are you looking for someone to help you grow? | CXKNXS7 0WMWVNZ",
+          "references": "<1777W2mc3e88489c977134b0b0859b1a@mindfulinpire365.com>",
+          "date": "2026-02-07T08:32:10.000Z",
+          "to": {
+            "value": [
+              {
+                "address": "andreas.franlund@aifysweden.com",
+                "name": ""
+              }
+            ],
+            "html": "<span class=\"mp_address_group\"><a href=\"mailto:andreas.franlund@aifysweden.com\" class=\"mp_address_email\">andreas.franlund@aifysweden.com</a></span>",
+            "text": "andreas.franlund@aifysweden.com"
+          },
+          "from": {
+            "value": [
+              {
+                "address": "erin.gilmore@mindfulinpire365.com",
+                "name": "erin gilmore"
+              }
+            ],
+            "html": "<span class=\"mp_address_group\"><span class=\"mp_address_name\">erin gilmore</span> &lt;<a href=\"mailto:erin.gilmore@mindfulinpire365.com\" class=\"mp_address_email\">erin.gilmore@mindfulinpire365.com</a>&gt;</span>",
+            "text": "\"erin gilmore\" <erin.gilmore@mindfulinpire365.com>"
+          },
+          "messageId": "<1777W2mc3e88489c977134b0b0859b1a@mindfulinpire365.com>"
+        },
+        "pairedItem": {
+          "item": 0
+        }
+      }
+    ]
+  },
+  "connections": {
+    "Gmail Trigger": {
+      "main": [
+        [
+          {
+            "node": "Motesinbjudan detektor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Motesinbjudan detektor": {
+      "main": [
+        [
+          {
+            "node": "If10",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skapa cleantext": {
+      "main": [
+        [
+          {
+            "node": "Gmail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch1": {
+      "main": [
+        [
+          {
+            "node": "Code1",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI Agent3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Mail Uppdelningar",
+            "type": "ai_languageModel",
+            "index": 0
+          },
+          {
+            "node": "Struktur Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          },
+          {
+            "node": "Mail Uppdelningar2",
+            "type": "ai_languageModel",
+            "index": 0
+          },
+          {
+            "node": "AI Agent2",
+            "type": "ai_languageModel",
+            "index": 0
+          },
+          {
+            "node": "AI Agent3",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mail Uppdelningar": {
+      "main": [
+        [
+          {
+            "node": "Markera hog prioritet/kundarende",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Markera last2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [],
+        []
+      ]
+    },
+    "Markera last2": {
+      "main": [
+        [
+          {
+            "node": "Markera lag prioritet/salj",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Markera hog prioritet/kundarende": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Struktur Agent": {
+      "main": [
+        [
+          {
+            "node": "Mail Uppdelningar2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Struktur Agent",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail": {
+      "main": [
+        [
+          {
+            "node": "Thread analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Thread analysis": {
+      "main": [
+        [
+          {
+            "node": "Switch1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code1": {
+      "main": [
+        [
+          {
+            "node": "AI Agent2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If10": {
+      "main": [
+        [
+          {
+            "node": "If14",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Svara email6": {
+      "main": [
+        [
+          {
+            "node": "Send a message7",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skapa utkast6": {
+      "main": [
+        [
+          {
+            "node": "Send a message8",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code3": {
+      "main": [
+        [
+          {
+            "node": "Send a message18",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send a message18": {
+      "main": [
+        [
+          {
+            "node": "Wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait": {
+      "main": [
+        [
+          {
+            "node": "Switch8",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch8": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Svara email6",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait3",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skapa utkast6",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait3": {
+      "main": [
+        [
+          {
+            "node": "Svara email8",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Svara email8": {
+      "main": [
+        [
+          {
+            "node": "Bekräftelse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If14": {
+      "main": [
+        [
+          {
+            "node": "Skapa cleantext",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Svara email13": {
+      "main": [
+        [
+          {
+            "node": "Bekräftelse3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait13": {
+      "main": [
+        [
+          {
+            "node": "Svara email13",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch2": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Svara email3",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait13",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skapa utkast3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait12": {
+      "main": [
+        [
+          {
+            "node": "Switch2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send a message23": {
+      "main": [
+        [
+          {
+            "node": "Wait12",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code8": {
+      "main": [
+        [
+          {
+            "node": "Send a message23",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skapa utkast3": {
+      "main": [
+        [
+          {
+            "node": "Send a message6",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Svara email3": {
+      "main": [
+        [
+          {
+            "node": "Send a message5",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Markera hog prioritet/kundarende1": {
+      "main": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Markera last9": {
+      "main": [
+        [
+          {
+            "node": "Markera lag prioritet/salj1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pinecone Vector Store": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings OpenAI": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Pinecone Vector Store",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model1": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser1": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Code3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pinecone Vector Store1": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings OpenAI1": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Pinecone Vector Store1",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model2": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser2": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent1": {
+      "main": [
+        [
+          {
+            "node": "Code8",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Markera last1": {
+      "main": [
+        []
+      ]
+    },
+    "Send a message7": {
+      "main": [
+        [
+          {
+            "node": "Markera last1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Bekräftelse": {
+      "main": [
+        [
+          {
+            "node": "Markera last5",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send a message8": {
+      "main": [
+        [
+          {
+            "node": "Markera last7",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mail Uppdelningar2": {
+      "main": [
+        [
+          {
+            "node": "Markera hog prioritet/kundarende1",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Markera last9",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Send a message5": {
+      "main": [
+        [
+          {
+            "node": "Markera last11",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Bekräftelse3": {
+      "main": [
+        [
+          {
+            "node": "Markera last12",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send a message6": {
+      "main": [
+        [
+          {
+            "node": "Markera last13",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent2": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser3": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "AI Agent2",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "Markera last3",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Struktur Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent3": {
+      "main": [
+        [
+          {
+            "node": "If1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If1": {
+      "main": [
+        [
+          {
+            "node": "Markera last8",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mail Uppdelningar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser4": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "AI Agent3",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "1thg97qbMP6nuf4Q"
+  },
+  "versionId": "648d715b-39c3-4679-b7bc-a857d6a273a4",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "752b086a409cd7ad465388bcb6bf7bae54ae08cfac385242c90120e8be27e8aa"
+  },
+  "id": "U4YVLqzwIHCJsEK8",
+  "tags": [
+    {
+      "updatedAt": "2025-04-25T14:37:24.907Z",
+      "createdAt": "2025-04-25T14:37:24.907Z",
+      "id": "Mxs1y08oh1ccU9oC",
+      "name": "Nova - Personlig ass"
+    }
+  ]
+}
